@@ -152,6 +152,7 @@ def update_centroids(  # noqa: PLR0912
 
     # Compute distances to find outliers (embeddings far from all centroids)
     batch_size = 4096
+    centroid_batch_size = 10_240
     num_embeddings = flat_embeddings.shape[0]
     outlier_mask = torch.zeros(num_embeddings, dtype=torch.bool, device=device)
     threshold_sq = cluster_threshold**2
@@ -176,9 +177,17 @@ def update_centroids(  # noqa: PLR0912
         for i in range(0, num_embeddings, batch_size):
             batch = flat_embeddings[i : i + batch_size]
             x2 = torch.sum(batch**2, dim=1, keepdim=True)
-            y2 = torch.sum(existing_centroids**2, dim=1)
-            dists_sq = x2 + y2 - 2 * torch.matmul(batch, existing_centroids.T)
-            min_dists_sq, _ = torch.min(dists_sq, dim=1)
+            min_dists_sq = None
+            for centroid_batch in existing_centroids.split(centroid_batch_size):
+                y2 = torch.sum(centroid_batch**2, dim=1)
+                dists_sq = x2 + y2 - 2 * torch.matmul(batch, centroid_batch.T)
+                batch_min_dists_sq, _ = torch.min(dists_sq, dim=1)
+                min_dists_sq = (
+                    batch_min_dists_sq
+                    if min_dists_sq is None
+                    else torch.minimum(min_dists_sq, batch_min_dists_sq)
+                )
+                del dists_sq
             outlier_mask[i : i + batch_size] = min_dists_sq > threshold_sq
 
     outliers = flat_embeddings[outlier_mask]

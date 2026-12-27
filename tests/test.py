@@ -3,9 +3,11 @@ import os
 import shutil
 from datetime import date
 
+import numpy as np
 import pytest
 import torch
 from fast_plaid import filtering, search
+from fast_plaid.search.update import update_centroids
 
 
 @pytest.fixture
@@ -27,6 +29,49 @@ def test_index_path(tmp_path):
 def fast_plaid_index(test_index_path):
     """Create a FastPlaid instance for testing."""
     return search.FastPlaid(index=test_index_path, device="cpu")
+
+
+@pytest.mark.parametrize(("n_points", "n_centroids"), [(11, 10_241), (4101, 17)])
+def test_update_centroids_bounds_distance_blocks(
+    test_index_path, monkeypatch, n_points, n_centroids
+):
+    """The nearest centroid can be in either block, including the tail."""
+    centroids = torch.zeros(n_centroids, 8)
+    centroids[-1, 0] = 8.0
+    np.save(os.path.join(test_index_path, "centroids.npy"), centroids.numpy())
+    points = torch.zeros(n_points, 8)
+    points[:, 0] = torch.arange(n_points) % 9
+    # Points exactly one unit from a centroid are not outliers.
+    expected = points[(points[:, 0] > 1) & (points[:, 0] < 7)]
+    selected = []
+
+    def capture_kmeans(documents_embeddings, **_: object) -> torch.Tensor:
+        selected.append(documents_embeddings)
+        return documents_embeddings[:1]
+
+    matmul = torch.matmul
+    blocks = []
+
+    def bounded_matmul(left, right) -> torch.Tensor:
+        blocks.append((left.shape[0], right.shape[1]))
+        return matmul(left, right)
+
+    monkeypatch.setattr(torch, "matmul", bounded_matmul)
+    update_centroids(
+        index_path=test_index_path,
+        new_embeddings=points,
+        cluster_threshold=1.0,
+        device="cpu:0",  # Exercise the dense path using CPU tensors.
+        kmeans_niters=1,
+        max_points_per_centroid=256,
+        seed=42,
+        compute_kmeans_fn=capture_kmeans,
+    )
+
+    assert blocks
+    assert all(rows <= 4096 and columns <= 10_240 for rows, columns in blocks)
+    assert len(selected) == 1
+    torch.testing.assert_close(selected[0], expected, rtol=0, atol=0)
 
 
 class TestBasicCreateAndSearch:
